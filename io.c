@@ -340,6 +340,7 @@ static void __enqueue_io_req(int sqid, int cqid, int sq_entry, unsigned long lon
 	w->nsecs_start = nsecs_start;
 	w->nsecs_enqueue = local_clock();
 	w->nsecs_target = ret->nsecs_target;
+	w->lat = ret->lat;
 	w->status = ret->status;
 	w->result0 = (unsigned int)(ret->result & 0xFFFFFFFF);
 	w->result1 = (unsigned int)(ret->result >> 32);
@@ -680,12 +681,22 @@ static int nvmev_io_worker(void *data)
 
 #ifdef PERF_DEBUG
 				w->nsecs_cq_filled = local_clock() + delta;
-				trace_printk("%llu %llu %llu %llu %llu %llu\n", w->nsecs_start,
-					     w->nsecs_enqueue - w->nsecs_start,
-					     w->nsecs_copy_start - w->nsecs_start,
-					     w->nsecs_copy_done - w->nsecs_start,
-					     w->nsecs_cq_filled - w->nsecs_start,
-					     w->nsecs_target - w->nsecs_start);
+				/* See SWAP_LATENCY_BREAKDOWN.md sections 5 and 9.
+				 * fw/wb/lun_h/lun_gc/nand/chan/pcie/gc are resource
+				 * time consumed; their sum may exceed `target`
+				 * because reads fan out across LUNs with max().
+				 * `target` is the critical-path device time;
+				 * `cq_filled` includes worker delivery slack.
+				 */
+				trace_printk("nvmev_lat qid=%d cid=%u start=%llu fw=%llu wb=%llu lun_h=%llu lun_gc=%llu nand=%llu chan=%llu pcie=%llu gc=%llu target=%llu cq_filled=%llu\n",
+					     w->sqid, w->command_id,
+					     w->nsecs_start,
+					     w->lat.fw, w->lat.wb,
+					     w->lat.lun_wait_host, w->lat.lun_wait_gc,
+					     w->lat.nand, w->lat.channel, w->lat.pcie,
+					     w->lat.gc_inline,
+					     w->nsecs_target - w->nsecs_start,
+					     w->nsecs_cq_filled - w->nsecs_start);
 #endif
 				mb(); /* Reclaimer shall see after here */
 				w->is_completed = true;

@@ -847,6 +847,8 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 	uint64_t nsecs_completed, nsecs_latest = nsecs_start;
 	uint32_t xfer_size, i;
 	uint32_t nr_parts = ns->nr_parts;
+	struct lat_breakdown lat = {0};
+	struct nand_lat_parts parts;
 
 	struct ppa prev_ppa;
 	struct nand_cmd srd = {
@@ -866,8 +868,10 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 
 	if (LBA_TO_BYTE(nr_lba) <= (KB(4) * nr_parts)) {
 		srd.stime += spp->fw_4kb_rd_lat;
+		lat.fw = spp->fw_4kb_rd_lat;
 	} else {
 		srd.stime += spp->fw_rd_lat;
+		lat.fw = spp->fw_rd_lat;
 	}
 
 	for (i = 0; (i < nr_parts) && (start_lpn <= end_lpn); i++, start_lpn++) {
@@ -900,7 +904,12 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 			if (xfer_size > 0) {
 				srd.xfer_size = xfer_size;
 				srd.ppa = &prev_ppa;
-				nsecs_completed = ssd_advance_nand(conv_ftl->ssd, &srd);
+				nsecs_completed = ssd_advance_nand_lat(conv_ftl->ssd, &srd, &parts);
+				if (parts.wait_was_gc) lat.lun_wait_gc   += parts.lun_wait;
+				else                   lat.lun_wait_host += parts.lun_wait;
+				lat.nand    += parts.nand;
+				lat.channel += parts.channel;
+				lat.pcie    += parts.pcie;
 				nsecs_latest = max(nsecs_completed, nsecs_latest);
 			}
 
@@ -912,11 +921,17 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 		if (xfer_size > 0) {
 			srd.xfer_size = xfer_size;
 			srd.ppa = &prev_ppa;
-			nsecs_completed = ssd_advance_nand(conv_ftl->ssd, &srd);
+			nsecs_completed = ssd_advance_nand_lat(conv_ftl->ssd, &srd, &parts);
+			if (parts.wait_was_gc) lat.lun_wait_gc   += parts.lun_wait;
+			else                   lat.lun_wait_host += parts.lun_wait;
+			lat.nand    += parts.nand;
+			lat.channel += parts.channel;
+			lat.pcie    += parts.pcie;
 			nsecs_latest = max(nsecs_completed, nsecs_latest);
 		}
 	}
 
+	ret->lat = lat;
 	ret->nsecs_target = nsecs_latest;
 	ret->status = NVME_SC_SUCCESS;
 	return true;
@@ -943,6 +958,8 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 	uint64_t nsecs_latest;
 	uint64_t nsecs_xfer_completed;
 	uint32_t allocated_buf_size;
+	struct lat_breakdown lat = {0};
+	struct nand_lat_parts parts;
 
 	struct nand_cmd swr = {
 		.type = USER_IO,
@@ -965,6 +982,7 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 	nsecs_latest =
 		ssd_advance_write_buffer(conv_ftl->ssd, req->nsecs_start, LBA_TO_BYTE(nr_lba));
 	nsecs_xfer_completed = nsecs_latest;
+	lat.wb = nsecs_xfer_completed - req->nsecs_start;
 
 	swr.stime = nsecs_latest;
 
@@ -1001,7 +1019,12 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 		if (last_pg_in_wordline(conv_ftl, &ppa)) {
 			swr.ppa = &ppa;
 
-			nsecs_completed = ssd_advance_nand(conv_ftl->ssd, &swr);
+			nsecs_completed = ssd_advance_nand_lat(conv_ftl->ssd, &swr, &parts);
+			if (parts.wait_was_gc) lat.lun_wait_gc   += parts.lun_wait;
+			else                   lat.lun_wait_host += parts.lun_wait;
+			lat.nand    += parts.nand;
+			lat.channel += parts.channel;
+			lat.pcie    += parts.pcie;
 			nsecs_latest = max(nsecs_completed, nsecs_latest);
 
 			schedule_internal_operation(req->sq_id, nsecs_completed, wbuf,
@@ -1019,6 +1042,7 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 		/* Early completion */
 		ret->nsecs_target = nsecs_xfer_completed;
 	}
+	ret->lat = lat;
 	ret->status = NVME_SC_SUCCESS;
 
 	return true;

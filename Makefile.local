@@ -1,2 +1,6 @@
 # Define local configurations. DO NOT push the local configuration
 #KERNELDIR := /path/to/other/kernel/source
+
+# Per-request device-side latency breakdown via trace_printk in io.c.
+# See SWAP_LATENCY_BREAKDOWN.md.
+ccflags-y += -DPERF_DEBUG

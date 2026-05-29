@@ -109,6 +109,7 @@ struct nand_lun {
 	uint64_t next_lun_avail_time;
 	bool busy;
 	uint64_t gc_endtime;
+	int last_io_type;  /* USER_IO or GC_IO of the most recent op on this LUN */
 };
 
 struct ssd_channel {
@@ -257,7 +258,22 @@ void ssd_init_params(struct ssdparams *spp, uint64_t capacity, uint32_t nparts);
 void ssd_init(struct ssd *ssd, struct ssdparams *spp, uint32_t cpu_nr_dispatcher);
 void ssd_remove(struct ssd *ssd);
 
+/*
+ * Per-call latency components, filled by ssd_advance_nand_lat() so callers
+ * (conv_read / conv_write) can build a struct lat_breakdown. wait_was_gc is
+ * set when this op had to wait for a previous GC op on the same LUN.
+ */
+struct nand_lat_parts {
+	uint64_t lun_wait;
+	uint64_t nand;
+	uint64_t channel;
+	uint64_t pcie;
+	int      wait_was_gc;
+};
+
 uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd);
+uint64_t ssd_advance_nand_lat(struct ssd *ssd, struct nand_cmd *ncmd,
+			      struct nand_lat_parts *out);
 uint64_t ssd_advance_pcie(struct ssd *ssd, uint64_t request_time, uint64_t length);
 uint64_t ssd_advance_write_buffer(struct ssd *ssd, uint64_t request_time, uint64_t length);
 uint64_t ssd_next_idle_time(struct ssd *ssd);

@@ -1,0 +1,95 @@
+#!/usr/bin/env bpftrace
+/*
+ * Kernel-side stage histograms for swap I/O.
+ * Companion to NVMeVirt's per-request `nvmev_lat ...` trace_printk lines
+ * (see SWAP_LATENCY_BREAKDOWN.md).
+ *
+ * Stages captured (per swap bio, keyed by sector for in-flight correlation):
+ *   reclaim_to_block  : swap_*page entry  -> block:block_bio_queue
+ *   block_to_issue    : block:block_bio_queue   -> block:block_rq_issue
+ *   issue_to_complete : block:block_rq_issue    -> block:block_rq_complete
+ *   complete_to_done  : block:block_rq_complete -> end_swap_bio_*
+ *
+ * The "issue_to_complete" stage is the end-to-end time the kernel sees the
+ * device take. Inside it, NVMeVirt's `nvmev_lat` line further decomposes
+ * the device into fw/wb/lun/nand/chan/pcie/gc/delivery_slack.
+ *
+ * Filter: provide DEV_MAJOR and DEV_MINOR matching the swap device.
+ * For nvme: major is usually 259 (BLOCK_EXT_MAJOR); minor varies.
+ *   $ ls -l /dev/nvme0n1
+ *   $ cat /proc/swaps                  # confirm what is actually swap
+ *
+ * Usage:
+ *   sudo bpftrace -D DEV_MAJOR=259 -D DEV_MINOR=0 tools/swap_kernel.bt
+ *
+ * Notes:
+ *  - Modern kernels (>= 6.5) use swap_read_folio; older have swap_readpage.
+ *    The script probes both; missing probes are reported but non-fatal in
+ *    bpftrace >= 0.16.
+ *  - Keying by sector is fine for controlled swap tests (one in-flight
+ *    request per sector at a time). For workloads with high concurrency
+ *    on the same sector, extend to (sector, tid).
+ */
+
+BEGIN {
+    printf("# swap-path kernel stages (dev=%d:%d)\n",
+           $DEV_MAJOR, $DEV_MINOR);
+    printf("# Ctrl-C to stop and print histograms.\n");
+}
+
+/* (1) Swap entry: kswapd / direct reclaim about to issue swap I/O */
+kprobe:swap_writepage,
+kprobe:swap_read_folio,
+kprobe:swap_readpage
+{
+    @swap_in_ts[tid] = nsecs;
+}
+
+/* (2) Reclaim -> block layer. Stamp by sector once dev matches. */
+tracepoint:block:block_bio_queue
+/@swap_in_ts[tid] != 0 &&
+ (args->dev >> 20) == $DEV_MAJOR &&
+ (args->dev & 0xfffff) == $DEV_MINOR/
+{
+    @reclaim_to_block_us = hist((nsecs - @swap_in_ts[tid]) / 1000);
+    @bio_q_ts[args->sector] = nsecs;
+    delete(@swap_in_ts[tid]);
+}
+
+/* (3) Block layer queue -> driver dispatch */
+tracepoint:block:block_rq_issue
+/@bio_q_ts[args->sector] != 0/
+{
+    @block_to_issue_us = hist((nsecs - @bio_q_ts[args->sector]) / 1000);
+    @issue_ts[args->sector] = nsecs;
+    delete(@bio_q_ts[args->sector]);
+}
+
+/* (4) Driver dispatch -> IRQ-side completion (this is what NVMeVirt is
+ *     inside; its trace_printk further decomposes this delta). */
+tracepoint:block:block_rq_complete
+/@issue_ts[args->sector] != 0/
+{
+    @issue_to_complete_us = hist((nsecs - @issue_ts[args->sector]) / 1000);
+    @complete_ts[args->sector] = nsecs;
+    delete(@issue_ts[args->sector]);
+}
+
+/* (5) Driver complete -> mm wake (end_swap_bio_*) */
+kprobe:end_swap_bio_read,
+kprobe:end_swap_bio_write
+{
+    $bio = (struct bio *)arg0;
+    $sec = (uint64)$bio->bi_iter.bi_sector;
+    if (@complete_ts[$sec] != 0) {
+        @complete_to_done_us = hist((nsecs - @complete_ts[$sec]) / 1000);
+        delete(@complete_ts[$sec]);
+    }
+}
+
+END {
+    clear(@swap_in_ts);
+    clear(@bio_q_ts);
+    clear(@issue_ts);
+    clear(@complete_ts);
+}

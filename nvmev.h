@@ -169,6 +169,23 @@ struct nvmev_config {
 	unsigned int write_trailing; // ns
 };
 
+/*
+ * Per-request FTL latency breakdown. Components are RESOURCE TIME consumed
+ * by the modeled device; the sum can exceed (nsecs_target - nsecs_start)
+ * because reads fan out across LUNs/channels and the model returns max().
+ * See SWAP_LATENCY_BREAKDOWN.md section 9.
+ */
+struct lat_breakdown {
+	uint64_t fw;            /* firmware command latency                  */
+	uint64_t wb;            /* write buffer admission                    */
+	uint64_t lun_wait_host; /* LUN queueing behind another host I/O      */
+	uint64_t lun_wait_gc;   /* LUN queueing behind GC                    */
+	uint64_t nand;          /* sum of pg_rd_lat / pg_wr_lat / blk_er_lat */
+	uint64_t channel;       /* sum of channel xfer time                  */
+	uint64_t pcie;          /* sum of PCIe xfer time                     */
+	uint64_t gc_inline;     /* GC NAND time triggered by this host write */
+};
+
 struct nvmev_io_work {
 	int sqid;
 	int cqid;
@@ -183,6 +200,8 @@ struct nvmev_io_work {
 	unsigned long long nsecs_copy_start;
 	unsigned long long nsecs_copy_done;
 	unsigned long long nsecs_cq_filled;
+
+	struct lat_breakdown lat;
 
 	bool is_copied;
 	bool is_completed;
@@ -273,6 +292,7 @@ struct nvmev_result {
 	uint32_t status;
 	uint64_t nsecs_target;
 	uint64_t result;   /* for Zone Append: allocated SLBA */
+	struct lat_breakdown lat;
 };
 
 struct nvmev_ns {

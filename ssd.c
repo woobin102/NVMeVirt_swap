@@ -241,6 +241,7 @@ static void ssd_init_nand_lun(struct nand_lun *lun, struct ssdparams *spp)
 	}
 	lun->next_lun_avail_time = 0;
 	lun->busy = false;
+	lun->last_io_type = USER_IO;
 }
 
 static void ssd_remove_nand_lun(struct nand_lun *lun)
@@ -359,13 +360,15 @@ uint64_t ssd_advance_write_buffer(struct ssd *ssd, uint64_t request_time, uint64
 	return nsecs_latest;
 }
 
-uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
+uint64_t ssd_advance_nand_lat(struct ssd *ssd, struct nand_cmd *ncmd,
+			      struct nand_lat_parts *out)
 {
 	int c = ncmd->cmd;
 	uint64_t cmd_stime = (ncmd->stime == 0) ? __get_ioclock(ssd) : ncmd->stime;
 	uint64_t nand_stime, nand_etime;
 	uint64_t chnl_stime, chnl_etime;
 	uint64_t remaining, xfer_size, completed_time;
+	uint64_t chan_acc = 0, pcie_acc = 0;
 	struct ssdparams *spp;
 	struct nand_lun *lun;
 	struct ssd_channel *ch;
@@ -374,6 +377,14 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 	NVMEV_DEBUG(
 		"SSD: %p, Enter stime: %lld, ch %d lun %d blk %d page %d command %d ppa 0x%llx\n",
 		ssd, ncmd->stime, ppa->g.ch, ppa->g.lun, ppa->g.blk, ppa->g.pg, c, ppa->ppa);
+
+	if (out) {
+		out->lun_wait = 0;
+		out->nand = 0;
+		out->channel = 0;
+		out->pcie = 0;
+		out->wait_was_gc = 0;
+	}
 
 	if (ppa->ppa == UNMAPPED_PPA) {
 		NVMEV_ERROR("Error ppa 0x%llx\n", ppa->ppa);
@@ -385,6 +396,11 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 	ch = get_ch(ssd, ppa);
 	cell = get_cell(ssd, ppa);
 	remaining = ncmd->xfer_size;
+
+	if (out && lun->next_lun_avail_time > cmd_stime) {
+		out->lun_wait = lun->next_lun_avail_time - cmd_stime;
+		out->wait_was_gc = (lun->last_io_type == GC_IO);
+	}
 
 	switch (c) {
 	case NAND_READ:
@@ -401,20 +417,32 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		chnl_stime = nand_etime;
 
 		while (remaining) {
+			uint64_t chunk_chan, chunk_pcie = 0;
+
 			xfer_size = min(remaining, (uint64_t)spp->max_ch_xfer_size);
 			chnl_etime = chmodel_request(ch->perf_model, chnl_stime, xfer_size);
+			chunk_chan = chnl_etime - chnl_stime;
 
 			if (ncmd->interleave_pci_dma) { /* overlap pci transfer with nand ch transfer*/
 				completed_time = ssd_advance_pcie(ssd, chnl_etime, xfer_size);
+				chunk_pcie = completed_time - chnl_etime;
 			} else {
 				completed_time = chnl_etime;
 			}
+
+			chan_acc += chunk_chan;
+			pcie_acc += chunk_pcie;
 
 			remaining -= xfer_size;
 			chnl_stime = chnl_etime;
 		}
 
 		lun->next_lun_avail_time = chnl_etime;
+		if (out) {
+			out->nand = nand_etime - nand_stime;
+			out->channel = chan_acc;
+			out->pcie = pcie_acc;
+		}
 		break;
 
 	case NAND_WRITE:
@@ -428,6 +456,11 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		nand_etime = nand_stime + spp->pg_wr_lat;
 		lun->next_lun_avail_time = nand_etime;
 		completed_time = nand_etime;
+		if (out) {
+			out->nand = nand_etime - nand_stime;
+			out->channel = 0;
+			out->pcie = 0;
+		}
 		break;
 
 	case NAND_ERASE:
@@ -436,6 +469,8 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		nand_etime = nand_stime + spp->blk_er_lat;
 		lun->next_lun_avail_time = nand_etime;
 		completed_time = nand_etime;
+		if (out)
+			out->nand = nand_etime - nand_stime;
 		break;
 
 	case NAND_NOP:
@@ -450,7 +485,13 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
 		return 0;
 	}
 
+	lun->last_io_type = ncmd->type;
 	return completed_time;
+}
+
+uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
+{
+	return ssd_advance_nand_lat(ssd, ncmd, NULL);
 }
 
 uint64_t ssd_next_idle_time(struct ssd *ssd)
