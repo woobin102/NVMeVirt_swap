@@ -14,13 +14,14 @@
  * device take. Inside it, NVMeVirt's `nvmev_lat` line further decomposes
  * the device into fw/wb/lun/nand/chan/pcie/gc/delivery_slack.
  *
- * Filter: provide DEV_MAJOR and DEV_MINOR matching the swap device.
- * For nvme: major is usually 259 (BLOCK_EXT_MAJOR); minor varies.
- *   $ ls -l /dev/nvme0n1
- *   $ cat /proc/swaps                  # confirm what is actually swap
+ * Filter: pass the swap device major and minor as bpftrace positional args.
+ * Look up the SWAP device (not necessarily nvme0n1):
+ *   $ cat /proc/swaps                       # find the active swap partition
+ *   $ stat -c '%t %T' /dev/nvme1n1          # major minor in hex
+ *   #   "103 1"  ->  major = 0x103 = 259, minor = 0x1 = 1
  *
  * Usage:
- *   sudo bpftrace -D DEV_MAJOR=259 -D DEV_MINOR=0 tools/swap_kernel.bt
+ *   sudo bpftrace tools/swap_kernel.bt 259 1
  *
  * Notes:
  *  - Modern kernels (>= 6.5) use swap_read_folio; older have swap_readpage.
@@ -33,7 +34,7 @@
 
 BEGIN {
     printf("# swap-path kernel stages (dev=%d:%d)\n",
-           $DEV_MAJOR, $DEV_MINOR);
+           $1, $2);
     printf("# Ctrl-C to stop and print histograms.\n");
 }
 
@@ -48,8 +49,8 @@ kprobe:swap_readpage
 /* (2) Reclaim -> block layer. Stamp by sector once dev matches. */
 tracepoint:block:block_bio_queue
 /@swap_in_ts[tid] != 0 &&
- (args->dev >> 20) == $DEV_MAJOR &&
- (args->dev & 0xfffff) == $DEV_MINOR/
+ (args->dev >> 20) == $1 &&
+ (args->dev & 0xfffff) == $2/
 {
     @reclaim_to_block_us = hist((nsecs - @swap_in_ts[tid]) / 1000);
     @bio_q_ts[args->sector] = nsecs;
@@ -80,7 +81,7 @@ kprobe:end_swap_bio_read,
 kprobe:end_swap_bio_write
 {
     $bio = (struct bio *)arg0;
-    $sec = (uint64)$bio->bi_iter.bi_sector;
+    $sec = $bio->bi_iter.bi_sector;
     if (@complete_ts[$sec] != 0) {
         @complete_to_done_us = hist((nsecs - @complete_ts[$sec]) / 1000);
         delete(@complete_ts[$sec]);

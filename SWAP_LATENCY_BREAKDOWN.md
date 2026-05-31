@@ -342,33 +342,59 @@ and `cid = req->tag`. Filter to swap I/O only via the swap device's
 ### 11.2 One-shot run
 
 ```bash
-# 1. Find swap device major:minor
-ls -l /dev/nvme0n1
-#   crw-rw---- 1 root disk 259, 0 ...        -> DEV_MAJOR=259, DEV_MINOR=0
-cat /proc/swaps    # confirm /dev/nvme0n1 is active swap
+# 1. Find the ACTIVE swap device (not necessarily nvme0n1) and its major:minor
+cat /proc/swaps
+#   Filename       Type        Size      Used    Priority
+#   /dev/nvme1n1   partition   14698700  1033472 -2
+SWAP=/dev/nvme1n1
+
+# stat prints them in hex; convert to decimal for the bpftrace args
+read MAJ_HEX MIN_HEX < <(stat -c '%t %T' "$SWAP")
+MAJ=$((16#$MAJ_HEX)); MIN=$((16#$MIN_HEX))
+echo "swap device $SWAP -> major=$MAJ minor=$MIN"
 
 # 2. Start kernel-side capture (background)
-sudo bpftrace -D DEV_MAJOR=259 -D DEV_MINOR=0 \
-    tools/swap_kernel.bt > kernel.log &
+sudo bpftrace tools/swap_kernel.bt $MAJ $MIN > kernel.log &
 BPF=$!
 
 # 3. Start NVMeVirt device-side capture (background)
-sudo cat /sys/kernel/debug/tracing/trace_pipe \
-    | grep --line-buffered nvmev_lat > nvmev.log &
+sudo sh -c 'cat /sys/kernel/debug/tracing/trace_pipe \
+    | grep --line-buffered nvmev_lat > nvmev.log' &
 TRACE=$!
 
-# 4. Drive a swap workload. Cgroup-bounded memory is the most reproducible.
-sudo systemd-run --scope -p MemoryHigh=512M -p MemoryMax=1G \
-    stress-ng --vm 1 --vm-bytes 8G --timeout 30
+# Give probes a moment to attach
+sleep 1
+
+# 4. Drive a swap workload. No extra packages needed -- this allocates
+#    inside a memory cgroup that forces aggressive swap.
+sudo systemd-run --scope -p MemoryHigh=512M -p MemoryMax=1G -- \
+    python3 -c '
+import time
+buf = bytearray(2 * 1024 * 1024 * 1024)   # 2 GiB; touches pages on alloc
+for i in range(0, len(buf), 4096):        # walk to keep pressure high
+    buf[i] = (i >> 12) & 0xff
+time.sleep(10)
+'
+
+# Alternative if you prefer stress-ng:
+#   sudo apt install -y stress-ng
+#   sudo systemd-run --scope -p MemoryHigh=512M -p MemoryMax=1G \
+#       stress-ng --vm 1 --vm-bytes 8G --timeout 30
 
 # 5. Stop captures
 sudo kill -INT $BPF $TRACE
-wait
+wait 2>/dev/null
 
 # 6. Summarize
 python3 tools/parse_nvmev.py nvmev.log
-cat kernel.log      # bpftrace histograms
+echo "----- kernel histograms -----"
+cat kernel.log
 ```
+
+Caveat on the device filter: in 6.x kernels `dev_t` packs as
+`major << 20 | minor`, so for nvme (extended-major 259) you typically see
+`stat -c '%t %T'` returning `103 X` (hex). The block tracepoint's `args->dev`
+field uses the same encoding, which is what `swap_kernel.bt` decodes.
 
 ### 11.3 Reading the output
 
